@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using System.Xml;
@@ -25,8 +26,6 @@ namespace IngameScript
 {
     public partial class Program : MyGridProgram
     {
-
-
         // SETTINGS ===============================================================================
 
         // Choose between using delta position or world position
@@ -36,35 +35,42 @@ namespace IngameScript
         Vector3D deltaPositionCockpitFrame = new Vector3D(0, 0, 0);
 
         // Desired World Position
-        Vector3D desiredPosition = new Vector3D(0, 0, 0);
+        Vector3D referencePosition = new Vector3D(0, 0, 0);
 
         // Name of refernce cockpit
         string COCKPIT_NAME = "Cockpit";
 
-        // Feedback Control Gains
+        // Controller Params
         double gainVel      = 0.2;
         double gainAcc      = 2;
         double gainJerk     = 12;
-        double gainOmega = 6;
+        double gainOmega    = 6;
 
-        int velocityControlMode = 0;
+        double velControlPower = 1;
 
         // END OF SETTTINGS ========================================================================
 
 
 
-        double timeStepS;
+        public const double MAX_OMEGA = Math.PI;
 
-        double MAX_SPEED = 100;
-        double MAX_EFFECTIVE_THRUST = 0; // To be Set programatically
-        double MAX_OMEGA = Math.PI;
+        public double timeStepS = 0;
 
-        IMyCockpit cockpit = null;
-        List<IMyThrust> forwardThrusters = new List<IMyThrust>();
-        List<IMyGyro> gyros = new List<IMyGyro>();
+        public double maxEffectiveThrust = 0;
 
-        Vector3D velMinus1 = new Vector3D(0, 0, 0);
-        Vector3D velMinus2 = new Vector3D(0, 0, 0);
+        public IMyCockpit       cockpit = null;
+        public List<IMyThrust>  forwardThrusters = new List<IMyThrust>();
+        public List<IMyGyro>    gyros = new List<IMyGyro>();
+
+        public Vector3D[] pastVelocities;
+
+        public static Vector3D InferAccel(Vector3D[] velocities, double timeStepS)
+        {
+            Vector3D inferredAcceleration = (3 * velocities[0] - 4 * velocities[1] + velocities[2]) / (2 * timeStepS);
+            return inferredAcceleration;
+        }
+
+        private AccelerationController accelController;
 
         // Constructor
         public Program()
@@ -78,146 +84,159 @@ namespace IngameScript
             Base6Directions.Direction thrusterDirection = Base6Directions.Direction.Forward;
             switch (cockpit.Orientation.Forward)
             {
-                case Base6Directions.Direction.Forward: thrusterDirection = Base6Directions.Direction.Backward; break;
-                case Base6Directions.Direction.Backward: thrusterDirection = Base6Directions.Direction.Forward; break;
-                case Base6Directions.Direction.Left: thrusterDirection = Base6Directions.Direction.Right; break;
-                case Base6Directions.Direction.Right: thrusterDirection = Base6Directions.Direction.Left; break;
-                case Base6Directions.Direction.Up: thrusterDirection = Base6Directions.Direction.Down; break;
-                case Base6Directions.Direction.Down: thrusterDirection = Base6Directions.Direction.Up; break;
+                case Base6Directions.Direction.Forward:     thrusterDirection = Base6Directions.Direction.Backward;     break;
+                case Base6Directions.Direction.Backward:    thrusterDirection = Base6Directions.Direction.Forward;      break;
+                case Base6Directions.Direction.Left:        thrusterDirection = Base6Directions.Direction.Right;        break;
+                case Base6Directions.Direction.Right:       thrusterDirection = Base6Directions.Direction.Left;         break;
+                case Base6Directions.Direction.Up:          thrusterDirection = Base6Directions.Direction.Down;         break;
+                case Base6Directions.Direction.Down:        thrusterDirection = Base6Directions.Direction.Up;           break;
                 default: break;
             }
             GridTerminalSystem.GetBlocksOfType(forwardThrusters, (thruster) => thruster.Orientation.Forward == thrusterDirection);
-            MAX_EFFECTIVE_THRUST = 0;
-            foreach (IMyThrust thruster in forwardThrusters)
-            {
-                MAX_EFFECTIVE_THRUST += thruster.MaxEffectiveThrust;
-            }
 
             // Get gyros
             GridTerminalSystem.GetBlocksOfType(gyros);
-            foreach (IMyGyro gyro in gyros)
+            
+            // Calculate max effective thrust
+            foreach (IMyThrust thruster in forwardThrusters)
             {
-                gyro.GyroOverride = true;
+                if(thruster.IsWorking)
+                {
+                    maxEffectiveThrust += thruster.MaxEffectiveThrust;
+                }
             }
+
 
             if (useDeltaPosition)
             {
-                Vector3D cockpitForwardShipFrame = Vector3D.TransformNormal(cockpit.WorldMatrix.Forward, MatrixD.Transpose(cockpit.WorldMatrix));
-                Vector3D cockpitLeftShipFrame = Vector3D.TransformNormal(cockpit.WorldMatrix.Left, MatrixD.Transpose(cockpit.WorldMatrix));
-                Vector3D cockpitUpShipFrame = Vector3D.TransformNormal(cockpit.WorldMatrix.Up, MatrixD.Transpose(cockpit.WorldMatrix));
-
-                // MatrixD idealCockpitMatrix = MatrixD.CreateWorld(Vector3D.Zero, cockpit.WorldMatrix.Forward, cockpit.WorldMatrix.Up);
+                Vector3D forwardShipFrame   = Vector3D.Forward;
+                Vector3D leftShipFrame      = Vector3D.Left;
+                Vector3D upShipFrame        = Vector3D.Up;
 
                 Vector3D deltaPositionShipFrame =
-                    deltaPositionCockpitFrame.X * cockpitForwardShipFrame +
-                    deltaPositionCockpitFrame.Y * cockpitLeftShipFrame +
-                    deltaPositionCockpitFrame.Z * cockpitUpShipFrame;
+                    deltaPositionCockpitFrame.X * forwardShipFrame +
+                    deltaPositionCockpitFrame.Y * leftShipFrame +
+                    deltaPositionCockpitFrame.Z * upShipFrame;
 
                 Vector3D position = cockpit.GetPosition();
                 Vector3D deltaPosition = Vector3D.TransformNormal(deltaPositionShipFrame, cockpit.WorldMatrix);
-                desiredPosition = position + deltaPosition;
+                referencePosition = position + deltaPosition;
+            }
+
+            pastVelocities = new Vector3D[3];
+
+            double mass = cockpit.CalculateShipMass().PhysicalMass;
+            accelController = new AccelerationController(gainVel, gainAcc, gainJerk, velControlPower, maxEffectiveThrust / mass);
+        }
+
+        public void ReleaseOverrides()
+        {
+            // Release thrusters and re-enable dampeners
+            foreach (IMyThrust thruster in forwardThrusters)
+            {
+                thruster.ThrustOverridePercentage = 0;
+            }
+            cockpit.DampenersOverride = true;
+
+            // Release gyros
+            foreach (IMyGyro gyro in gyros)
+            {
+                gyro.GyroOverride = false;
             }
         }
 
         public void Save()
         {
-            cockpit.DampenersOverride = true;
+            ReleaseOverrides();
         }
 
         // Main called every update period
         public void Main(string argument, UpdateType updateSource)
         {
-            timeStepS = (Runtime.LastRunTimeMs + Runtime.TimeSinceLastRun.Milliseconds) / 1000;
+            timeStepS = Runtime.TimeSinceLastRun.TotalSeconds;
+            if (timeStepS <= 0 || double.IsNaN(timeStepS) || double.IsInfinity(timeStepS))
+            {
+                timeStepS = 1.0 / 60.0;
+            }
 
             // Get initial values
             Vector3D pos0 = cockpit.GetPosition();
             Vector3D vel0 = cockpit.GetShipVelocities().LinearVelocity;
-            Vector3D acc0 = (3 * vel0 - 4 * velMinus1 + velMinus2) / (2 * timeStepS);
-            double mass = cockpit.CalculateShipMass().PhysicalMass;
-            double thrustForceMag0 = 0;
-            foreach (IMyThrust thruster in forwardThrusters)
-            {
-                thrustForceMag0 += thruster.CurrentThrust;
-            }
-            Vector3D thrustForce0 = thrustForceMag0 * cockpit.WorldMatrix.Forward;
+            pastVelocities[0] = vel0;
+            Vector3D acc0 = InferAccel(pastVelocities, timeStepS);
+
+            // Calculate reference acceleration
+            Vector3D accelRef = accelController.CalcRefAccel(referencePosition, pos0, vel0, acc0, timeStepS);
 
             // Thrust Vector Controller
-            Vector3D deltaPos = desiredPosition - pos0;
-            Vector3D velocityRefUncapped;
-
-            if (velocityControlMode == 0)
-            {
-                velocityRefUncapped = gainVel * deltaPos;
-            }
-            else if (velocityControlMode == 1)
-            {
-                double max_upward_acc = MAX_EFFECTIVE_THRUST / mass - 9.81;
-                double gainVelWithMaxAccCalc = gainVel * Math.Sqrt(2 * max_upward_acc);
-                velocityRefUncapped.X = gainVelWithMaxAccCalc * Math.Sign(deltaPos.X) * Math.Sqrt(Math.Abs(deltaPos.X));
-                velocityRefUncapped.Y = gainVelWithMaxAccCalc * Math.Sign(deltaPos.Y) * Math.Sqrt(Math.Abs(deltaPos.Y));
-                velocityRefUncapped.Z = gainVelWithMaxAccCalc * Math.Sign(deltaPos.Z) * Math.Sqrt(Math.Abs(deltaPos.Z));
-            }
-            else
-            {
-                velocityRefUncapped = new Vector3D(0, 0, 0);
-            }
+            double mass = cockpit.CalculateShipMass().PhysicalMass;
+            Vector3D thrustRef = mass * accelRef;
+            double thrustControlMag = thrustRef.Dot(cockpit.WorldMatrix.Forward);
+            thrustControlMag = Math.Min(Math.Max(thrustControlMag, 0), maxEffectiveThrust);
             
-            double velocityRefMag = Math.Min(velocityRefUncapped.Length(), MAX_SPEED);
-            Vector3D velocityRef = velocityRefMag * velocityRefUncapped.Normalized();
-
-            Vector3D accelRef = gainAcc * (velocityRef - vel0);
-            Vector3D jerkRef = gainJerk * (accelRef - acc0);
-            Vector3D thrustForceDotRef = mass * jerkRef;
-
-            Vector3D thrustForceRef = thrustForce0 + thrustForceDotRef * timeStepS;
-            double thrustForceMagInUncapped = thrustForceRef.Dot(cockpit.WorldMatrix.Forward);
-            double thrustForceMagIn = Math.Min(Math.Max(thrustForceMagInUncapped, 0), MAX_EFFECTIVE_THRUST);
 
             // Gyro Controller
             // Get thrust vector in ship coords
-            // thrustForceRefShipCoords = cockPit.WorldMatrix.inverse * thrustForceRef
-            Vector3D thrustForceRefShipCoords = Vector3D.TransformNormal(thrustForceRef, MatrixD.Transpose(cockpit.WorldMatrix));
+            // accelRefShipCoords = cockPit.WorldMatrix.inverse * accelRef
+            Vector3D accelRefShipCoords = Vector3D.TransformNormal(accelRef, MatrixD.Transpose(cockpit.WorldMatrix));
 
             // Delta Theta in ship coords
-            Vector3D forwardVecShipCoords = Vector3D.TransformNormal(cockpit.WorldMatrix.Forward, MatrixD.Transpose(cockpit.WorldMatrix));
-            Vector3D deltaThetaTempShipCoords = forwardVecShipCoords.Cross(thrustForceRefShipCoords.Normalized());
-            double deltaThetaMag = Math.Asin(deltaThetaTempShipCoords.Length());
-            Vector3D deltaThetaShipCoords = deltaThetaMag * deltaThetaTempShipCoords.Normalized();
+            Vector3D forwardVecShipCoords = Vector3D.Forward;
+            Vector3D forwardCrossAccelRefShipCoords = forwardVecShipCoords.Cross(AccelerationController.NormalizeOrZero(accelRefShipCoords));
+            double deltaThetaMag = Math.Asin(forwardCrossAccelRefShipCoords.Length());
+            Vector3D deltaThetaDirection = AccelerationController.NormalizeOrZero(forwardCrossAccelRefShipCoords);
+            Vector3D deltaThetaShipCoords = deltaThetaMag * deltaThetaDirection;
 
             Vector3D omegaInShipCoordsUncapped = gainOmega * deltaThetaShipCoords;
-            double omegaInMag = Math.Min(omegaInShipCoordsUncapped.Length(), MAX_OMEGA);
-            Vector3D omegaInShipCoords = omegaInMag * omegaInShipCoordsUncapped.Normalized();
+            double omegaControlMagUncapped = gainOmega * deltaThetaMag;
+            double omegaControlMag = Math.Min(omegaControlMagUncapped, MAX_OMEGA);
+            Vector3D omegaControlShipCoords = omegaControlMag * deltaThetaDirection;
 
-            // Set Inputs
+            // Set thruster overrides
             cockpit.DampenersOverride = false;
-            float thrustOverridePercentage = (float)(thrustForceMagIn / MAX_EFFECTIVE_THRUST);
+            float thrustOverridePercentage = (float)(thrustControlMag / maxEffectiveThrust);
             foreach (IMyThrust thruster in forwardThrusters)
             {
                 thruster.ThrustOverridePercentage = thrustOverridePercentage;
             }
 
+            // Set gyro overrides
             foreach (IMyGyro gyro in gyros)
             {
-                gyro.Roll = -(float)omegaInShipCoords.Z;
-                gyro.Pitch = -(float)omegaInShipCoords.X;
-                gyro.Yaw = -(float)omegaInShipCoords.Y;
-
-
-                // switch (gyro.Orientation.Forward)
-                // {
-                //     case Base6Directions.Direction.Forward:
-                //     case Base6Directions.Direction.Backward:
-                //     case Base6Directions.Direction.Left:
-                //     case Base6Directions.Direction.Right:
-                //     case Base6Directions.Direction.Up:
-                //     case Base6Directions.Direction.Down:
-                //     default: break;
-                // }
+                gyro.GyroOverride = true;
+                gyro.Pitch  = -(float)omegaControlShipCoords.X;
+                gyro.Yaw    = -(float)omegaControlShipCoords.Y;
+                gyro.Roll   = -(float)omegaControlShipCoords.Z;
             }
 
+            // Write debug info
+            IMyTextSurface middleScreen = cockpit.GetSurface(0);
+            IMyTextSurface leftScreen   = cockpit.GetSurface(1);
+            IMyTextSurface rightScreen  = cockpit.GetSurface(2);
+            middleScreen.ContentType    = ContentType.TEXT_AND_IMAGE;
+            leftScreen.ContentType      = ContentType.TEXT_AND_IMAGE;
+            rightScreen.ContentType     = ContentType.TEXT_AND_IMAGE;
+
+            leftScreen.WriteText(
+                "maxEffectiveThrust: "      + maxEffectiveThrust.ToString("0.0") + "\n" +
+                "thrustOverridePercent: "   + thrustOverridePercentage.ToString("0.000") + "\n" +
+                "accelRef: "                + Vector3D.Round(accelRef, 2).ToString() + "\n",
+                false);
+
+            middleScreen.WriteText(
+                "pos0: " + Vector3D.Round(pos0, 2).ToString() + "\n" +
+                "vel0: " + Vector3D.Round(vel0, 2).ToString() + "\n" +
+                "acc0: " + Vector3D.Round(acc0, 2).ToString() + "\n" +
+                "posRef: " + Vector3D.Round(referencePosition, 0).ToString(),
+                false);
+
+            rightScreen.WriteText(
+                "",
+                false);
+
             // Set vars for next loop
-            velMinus2 = velMinus1;
-            velMinus1 = vel0;
+            pastVelocities[2] = pastVelocities[1];
+            pastVelocities[1] = pastVelocities[0];
         }
     }
 }

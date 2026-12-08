@@ -1,4 +1,4 @@
 *.asv
 
-rocket_control_v1/bin/Debug/
-rocket_control_v1/obj/Debug/
+rocket_control_v1/bin/
+rocket_control_v1/obj/
